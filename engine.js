@@ -189,9 +189,11 @@ function merge(list){
    minutes and sleep at bunk value) to 0 (very hard: about 90 minutes before you doze off, then light
    dozing worth a quarter as much). */
 var BUNK = {easy:0.85, hard:0.1, sol0:0.25, sol1:1.5, q0:0.25};
-function bunkOdds(e){
+/* cal: your own corrections to the latency and the sleep you get (see calibOf); none means the model as it is */
+function bunkOdds(e, cal){
   var g = Math.max(0, Math.min(1, (e - BUNK.hard)/(BUNK.easy - BUNK.hard)));
-  return {g:g, sol:BUNK.sol0 + (1 - g)*(BUNK.sol1 - BUNK.sol0), q:BUNK.q0 + (1 - BUNK.q0)*g};
+  var c = cal || {sol:1, q:1};
+  return {g:g, sol:(BUNK.sol0 + (1 - g)*(BUNK.sol1 - BUNK.sol0))*c.sol, q:Math.min(1, (BUNK.q0 + (1 - BUNK.q0)*g)*c.q)};
 }
 function bunkWord(g){ return g >= 0.75 ? 'Should sleep well' : g >= 0.4 ? 'Some sleep likely' : g >= 0.15 ? 'Mostly dozing' : 'Little or no sleep'; }
 /* A planned sleep you have not logged that should have started already: you are looking at the app,
@@ -439,7 +441,7 @@ function run(E, sleeps, until, ck, snapAt){
     if(asl && sm[3]){
       bk = bunkFor(sm);
       if(!bk){
-        var ez = (st.s - 0.5*c)/sd.Pref - CAF.ease*cfm + DEBT.ease*Math.max(0, debt), od = bunkOdds(ez);
+        var ez = (st.s - 0.5*c)/sd.Pref - CAF.ease*cfm + DEBT.ease*Math.max(0, debt), od = bunkOdds(ez, E.cal);
         bk = {a:sm[0], b:sm[1], ease:ez, g:od.g, sol:od.sol, q:od.q}; bunks.push(bk);
       }
     }
@@ -756,9 +758,10 @@ function planLayover(E, L, base, fx){
 var cache = {key:null, val:null};
 function plan(S, now, opt){
   var noCache = opt && opt.noCache;
-  var key = JSON.stringify([S.home, S.bed, S.wake, S.landBed, S.van, S.ready, S.balance, S.light, S.night, S.flights, S.lay, S.actual, S.skips, cafLog(S), S.restRules]) + '|' + Math.floor(now/(5*MIN));
+  var key = JSON.stringify([S.home, S.bed, S.wake, S.landBed, S.van, S.ready, S.balance, S.light, S.night, S.flights, S.lay, S.actual, S.skips, cafLog(S), S.restRules, S.restLog]) + '|' + Math.floor(now/(5*MIN));
   if(!noCache && cache.key === key) return cache.val;
   var E = env(S, now);
+  E.cal = calibOf(S, 'bunk'); E.calH = calibOf(S, 'hotel');
   /* a sleep you logged during a flight you operate was in the bunk */
   function inBunk(x){ return E.F.some(function(f){ return f.role === 'operate' && x.a >= f.a && x.a < f.b; }); }
   var actual = (S.actual || []).filter(function(x){ return x.a > 0; }).map(function(x){ return {id:x.id, a:x.a, b:x.b == null ? null : x.b, kind:x.kind || ((x.b || now) - x.a >= 4*H ? 'main' : 'nap'), actual:true, bunk:inBunk(x)}; });
@@ -822,6 +825,76 @@ function plan(S, now, opt){
   var val = {E:E, R:R, flights:E.F, layovers:Ls, sleeps:sleeps, open:open, openEnd:openEnd};
   if(!noCache) cache = {key:key, val:val};
   return val;
+}
+
+/* ---------- your own record ----------
+   Each logged rest keeps what the model predicted for it (pred: sleep latency in minutes, and the share of
+   the rest that is sleep), taken from the model before your record, so the correction is measured against
+   the prediction and not against itself. A correction is the ratio of what you logged to what was predicted,
+   shrunk toward 1 (no change) by CALK rests' worth of prediction, so one rest moves it only a little. */
+var CALK = 2;
+function clampN(x, a, b){ return Math.max(a, Math.min(b, x)); }
+function calibOf(S, kind){
+  var out = {sol:1, q:1, n:0, nLat:0};
+  var L = (S && Array.isArray(S.restLog) ? S.restLog : []).filter(function(r){
+    return r && r.kind === kind && r.pred && r.slept != null && r.b > r.a; });
+  if(!L.length) return out;
+  var predSl = L.map(function(r){ return Math.max(0, (r.b - r.a)/MIN - r.pred.sol)*r.pred.q; });
+  var sumP = predSl.reduce(function(s, x){ return s + x; }, 0), meanP = sumP/L.length;
+  var sumO = L.reduce(function(s, r){ return s + r.slept; }, 0);
+  if(sumP + CALK*meanP > 0) out.q = clampN((sumO + CALK*meanP)/(sumP + CALK*meanP), 0.4, 1.5);
+  var LL = L.filter(function(r){ return r.lat != null; });
+  if(LL.length){
+    var pL = LL.reduce(function(s, r){ return s + r.pred.sol; }, 0), oL = LL.reduce(function(s, r){ return s + r.lat; }, 0);
+    var mL = pL/LL.length;
+    if(pL + CALK*mL > 0) out.sol = clampN((oL + CALK*mL)/(pL + CALK*mL), 0.4, 3);
+    out.nLat = LL.length;
+  }
+  out.n = L.length;
+  return out;
+}
+/* what a rest or a hotel nap starting at t would give you, from the model's state at t (as run works it out).
+   The raw model (no corrections) is kept too, because that is what a log entry stores as its prediction. */
+function restOdds(R, t, cal){
+  var p = ptAt(R, t);
+  var ez = (p.S - 0.5*p.cb)/R.Pref - CAF.ease*cafF(p.caf || 0) + DEBT.ease*Math.max(0, p.debt || 0);
+  var raw = bunkOdds(ez), od = bunkOdds(ez, cal);
+  return {ez:ez, g:od.g, solMin:od.sol*60, q:od.q, raw:{sol:raw.sol*60, q:raw.q, g:raw.g}};
+}
+/* your forecast for a rest (kind 'rest') or a hotel nap (kind 'hotel') from a to b, on the current plan */
+function forecastRest(S, now, a, b, kind){
+  var Pl = plan(S, now);
+  var o = restOdds(Pl.R, a, kind === 'hotel' ? Pl.E.calH : Pl.E.cal);
+  var durMin = (b - a)/MIN;
+  return {g:o.g, word:bunkWord(o.g), solMin:o.solMin, q:o.q, durMin:durMin,
+          sleepMin:Math.max(0, durMin - o.solMin)*o.q, pred:o.raw};
+}
+/* the plan again with extra naps added (nothing else moves) */
+function runWith(Pl, naps){
+  var extra = naps.map(function(n){ return {a:n.a, b:n.b, kind:'nap', actual:true, bunk:false}; });
+  return naps.length ? run(Pl.E, Pl.sleeps.concat(extra)) : Pl.R;
+}
+/* how you are after a nap that ends at b: your lowest alertness awake in the next 8 hours, and as you wake */
+function afterNap(R, b){
+  var mn = null;
+  R.pts.forEach(function(p){ if(p.t >= b && p.t <= b + 8*H && !p.sl && (mn === null || p.A < mn)) mn = p.A; });
+  return {minAfter:mn, wakeA:ptAt(R, b + 30*MIN).A};
+}
+/* a hotel nap: you fall asleep after your forecast latency, then sleep until b. Compares the same plan with and
+   without it: the flights (lowest point and landing) and how you are after the nap */
+function hotelNap(S, now, start, durMin){
+  var Pl = plan(S, now);
+  var o = restOdds(Pl.R, start, Pl.E.calH);
+  var a = start + o.solMin*MIN, b = start + durMin*MIN;
+  var has = b > a + 5*MIN;
+  var R2 = has ? runWith(Pl, [{a:a, b:b}]) : Pl.R;
+  function flights(R){ return Pl.E.F.map(function(f){
+    var mn = 101, land = null;
+    R.pts.forEach(function(p){ if(p.t >= f.a && p.t <= f.b && !p.sl){ if(p.A < mn) mn = p.A; land = p.A; } });
+    return {id:f.id, minA:mn < 101 ? mn : null, landA:land}; }); }
+  return {start:start, a:a, b:b, latencyMin:o.solMin, word:bunkWord(o.g), sleepMin:has ? Math.max(0, (b - a)/MIN) : 0,
+          has:has, flights:flights(Pl.R), flightsWith:flights(R2),
+          after:has ? afterNap(Pl.R, b) : null, afterWith:has ? afterNap(R2, b) : null};
 }
 
 /* ---------- changing a sleep ---------- */
@@ -1005,6 +1078,7 @@ return {
   crewBreaks:crewBreaks, bunkWord:bunkWord, rulesOf:rulesOf, restSlots:restSlots, slotOf:slotOf, cafLevel:cafLevel, DEBT:DEBT, vanOf:vanOf, leaveOf:leaveOf, findBest:findBest, clock:clock, cafAdvice:cafAdvice, easeOf:easeOf, gateOf:gateOf, whatIf:whatIf,
   H:H, PAR:PAR, airport:airport, offH:offH, localToMs:localToMs, msToLocal:msToLocal, hm:hm, dow:dow, dayKey:dayKey,
   dayShort:dayShort, dayLong:dayLong, dateStr:dateStr, addDays:addDays, zabbr:zabbr, pad:pad, isoUTC:isoUTC, parseLocal:parseLocal,
-  flightsOf:flightsOf, plan:plan, ptAt:ptAt, word:word, color:color, sunElev:sunElev
+  flightsOf:flightsOf, plan:plan, ptAt:ptAt, word:word, color:color, sunElev:sunElev,
+  calibOf:calibOf, forecastRest:forecastRest, hotelNap:hotelNap, bunkOdds:bunkOdds
 };
 })();

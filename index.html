@@ -212,13 +212,13 @@ details.how p{font-size:15px;line-height:21px;color:var(--sec)}
 (function(){
 'use strict';
 var BUILD = '23 Nov 2026 · build 53';
-var KEY = 'bodyclock2', H = BC.H;
+var KEY = 'bodyclock2', H = BC.H, MIN = 60000;
 
 /* ---------- state ---------- */
 function defaults(){
   return {v:1, home:'ATL', bed:'23:00', wake:'07:00', landBed:2, van:2, ready:0.75, balance:'balanced', light:50,
           night:{last:12}, caf:{on:true, cut:6, log:[]}, restRules:{start:10, end:30, wake:10, round:1, v:2}, lastSlot:1,
-          dests:DEFAULT_DESTS.slice(), flights:[], lay:{}, actual:[], skips:[]};
+          dests:DEFAULT_DESTS.slice(), flights:[], lay:{}, actual:[], skips:[], restLog:[], pvt:[]};
 }
 function load(){
   try{
@@ -235,6 +235,8 @@ function fix(o){
   if(!o.lay || typeof o.lay !== 'object') o.lay = {};
   if(!Array.isArray(o.actual)) o.actual = [];
   if(!Array.isArray(o.skips)) o.skips = [];
+  if(!Array.isArray(o.restLog)) o.restLog = [];
+  if(!Array.isArray(o.pvt)) o.pvt = [];
   if(!o.caf || typeof o.caf !== 'object') o.caf = {on:true, cut:6, log:[]};
   if(!Array.isArray(o.caf.log)) o.caf.log = [];
   if(o.caf.cut == null) o.caf.cut = 6;
@@ -1454,6 +1456,170 @@ function viewRest(id){
          '<div class="list"><div class="row static"><span class="main"><span class="t1">Expected rest</span></span><span class="val" style="color:var(--label)">' + (f.rest ? hrsTxt(f.rest) : 'None') + '</span>' +
          '<span class="stepper"><button type="button" data-act="rest" data-id="' + f.id + '" data-d="-0.5" aria-label="Less">−</button><span></span><button type="button" data-act="rest" data-id="' + f.id + '" data-d="0.5" aria-label="More">+</button></span></div></div>';
   }
+  h += '<div style="margin-top:12px"><button class="btn sec" type="button" data-go="fc/' + f.id + '">Forecast and log this flight</button></div>';
+  return h;
+}
+
+/* ---------- rest forecast and your record ----------
+   The forecast is the model's estimate. Each rest or hotel nap you log keeps what the model predicted for it,
+   and the corrections (engine: calibOf) move the forecast and the plan toward what you actually got.
+   Nothing here measures sleep: the times and minutes are what you type. */
+function fcClockName(ap){ return ap.code === 'UTC' ? 'UTC · Z' : shortCity(ap) + ' time · ' + ap.code; }
+function fcParse(tz, day, s){
+  var m = /^\s*(\d{1,2}):?(\d{2})\s*$/.exec(String(s || ''));
+  if(!m || +m[1] > 23 || +m[2] > 59) return null;
+  return BC.localToMs(tz, day + 'T' + BC.pad(+m[1]) + ':' + BC.pad(+m[2]));
+}
+function fcMinTxt(m){ m = Math.round(m); var hh = Math.floor(m/60), r = m % 60; return hh ? hh + ' h' + (r ? ' ' + r + ' min' : '') : r + ' min'; }
+function fcLines(fc){
+  var sl = Math.round(fc.solMin), sp = Math.round(fc.sleepMin);
+  return '<div class="t1">' + esc(fc.word) + '</div>' +
+         '<div class="t3" style="margin-top:4px">Falls asleep in about ' + (sl < 5 ? 'a few minutes' : sl + ' min') + '. Sleep about ' + (sp < 5 ? 'none' : fcMinTxt(sp)) + ' of ' + fcMinTxt(fc.durMin) + '.</div>';
+}
+function fcFormHTML(){
+  var L = V.fcLog, e = V.fcErr ? '<p class="err" style="margin:0 0 10px">' + esc(V.fcErr) + '</p>' : '';
+  return '<div class="card" style="margin-top:10px;padding:14px 16px">' + e +
+    '<div class="t3">Lay down (' + esc(fcClockName(L.ap)) + ')</div><input id="fcA" class="pill" inputmode="numeric" placeholder="hhmm" value="' + esc(BC.hm(L.tz, L.a)) + '" style="width:100%;box-sizing:border-box;margin:4px 0 10px">' +
+    '<div class="t3">Woke up (same clock)</div><input id="fcB" class="pill" inputmode="numeric" placeholder="hhmm" value="' + esc(BC.hm(L.tz, L.b)) + '" style="width:100%;box-sizing:border-box;margin:4px 0 10px">' +
+    '<div class="t3">Minutes to fall asleep (blank if not sure)</div><input id="fcLat" class="pill" inputmode="numeric" placeholder="e.g. 40" value="' + esc(L.lat == null ? '' : L.lat) + '" style="width:100%;box-sizing:border-box;margin:4px 0 10px">' +
+    '<div class="t3">Minutes you slept (0 if none)</div><input id="fcSlept" class="pill" inputmode="numeric" placeholder="e.g. 120" value="' + esc(L.slept == null ? '' : L.slept) + '" style="width:100%;box-sizing:border-box;margin:4px 0 12px">' +
+    '<div class="two" style="gap:8px"><button class="btn sec small" type="button" data-act="fcCancel">Cancel</button><button class="btn small" type="button" data-act="fcSave">Save</button></div>' +
+    '<div class="t3" style="margin-top:8px">Your own estimate is not a measurement. Log it anyway: it is the only record the forecast can learn from.</div></div>';
+}
+function fcOpen(ds){
+  var f = flightById(P(), ds.id);
+  if(!f){ return; }
+  var k = ds.k, a = +ds.a, b = +ds.b, ap = k === 'hotel' ? f.t : f.f;
+  V.fcLog = {k:k, a:a, b:b, ap:ap, tz:ap.tz, fid:f.id, lat:null, slept:null};
+  V.fcErr = ''; render();
+}
+function fcSaveLog(){
+  var L = V.fcLog; if(!L) return;
+  function bad(msg){ V.fcErr = msg; render(); }
+  var day = BC.dateStr(L.tz, L.a);
+  var a = fcParse(L.tz, day, $('#fcA').value), b = fcParse(L.tz, day, $('#fcB').value);
+  if(a == null || b == null){ return bad('Type the times as hhmm, for example 2130.'); }
+  if(b <= a) b += 24*H;
+  var hours = (b - a)/MIN;
+  var slept = parseFloat($('#fcSlept').value), latRaw = $('#fcLat').value.trim(), lat = latRaw === '' ? null : parseFloat(latRaw);
+  if(isNaN(slept) || slept < 0) return bad('Type how many minutes you slept (0 if none).');
+  if(slept > hours) return bad('More sleep than time in bed. Check the times.');
+  if(lat != null && (isNaN(lat) || lat < 0 || lat > hours)) return bad('Minutes to fall asleep must be between 0 and the time in bed.');
+  var kind = L.k === 'hotel' ? 'hotel' : 'bunk';
+  var pred = BC.forecastRest(S, now(), a, b, kind === 'hotel' ? 'hotel' : 'rest').pred;
+  if(!Array.isArray(S.restLog)) S.restLog = [];
+  S.restLog.push({id:uid(S.restLog), kind:kind, flight:L.fid, a:a, b:b, slept:slept, lat:lat, pred:pred, at:now()});
+  S.restLog.sort(function(p, q){ return p.a - q.a; });
+  V.fcLog = null; V.fcErr = ''; save(); render();
+}
+function viewFc(arg){
+  if(!Array.isArray(S.restLog)) S.restLog = [];
+  if(!Array.isArray(S.pvt)) S.pvt = [];
+  var Pl = P(), n = now(), f = arg ? flightById(Pl, arg) : null;
+  if(!f) f = Pl.flights.filter(function(x){ return x.role === 'operate' && x.b > n; })[0] || null;
+  var h = navBar(arg ? 'rest/' + arg : 'trip', arg ? 'Crew rest' : 'Trip');
+  if(!f) return h + '<p class="msg">No flight to forecast yet. Add an operating flight with its crew rest first.</p>';
+  var calB = BC.calibOf(S, 'bunk'), calH = BC.calibOf(S, 'hotel');
+  var rests = Pl.sleeps.filter(function(s){ return s.kind === 'rest' && String(s.flight) === String(f.id); });
+  h += '<header style="padding:0 4px 2px"><h1>Rest forecast</h1><div class="sub">' + esc(f.f.code + ' → ' + f.t.code + ' · ' + BC.dow(f.f.tz, f.a) + ' ' + BC.hm(f.f.tz, f.a)) + '</div></header>';
+  h += '<p class="foot">Predictions from the model, corrected by what you log. The app cannot measure your sleep.</p>';
+
+  /* crew rests on this flight */
+  h += '<h2 class="grp-h">Crew rest · ' + esc(shortCity(f.f)) + ' time</h2>';
+  if(!rests.length) h += '<p class="foot">No crew rest set for this flight yet. Set up the crew on the crew rest screen.</p>';
+  rests.forEach(function(r){
+    var fc = BC.forecastRest(S, n, r.a, r.b, 'rest');
+    var logging = V.fcLog && V.fcLog.k === 'bunk' && V.fcLog.a === r.a;
+    h += '<div class="card" style="margin-top:8px;padding:14px 16px"><div class="t3">' + esc(BC.hm(f.f.tz, r.a) + '–' + BC.hm(f.f.tz, r.b)) + ' · ' + esc(shortCity(f.f)) + ' time</div><div style="margin-top:6px">' + fcLines(fc) + '</div>' +
+      (logging ? fcFormHTML() : '<button class="btn sec small" type="button" data-act="fcOpen" data-k="bunk" data-a="' + r.a + '" data-b="' + r.b + '" data-id="' + f.id + '" style="margin-top:12px">Log how this rest went</button>') + '</div>';
+  });
+
+  /* hotel nap on arrival: with and without */
+  h += '<h2 class="grp-h">Hotel nap on arrival · ' + esc(shortCity(f.t)) + ' time</h2>';
+  var st = f.b + (+S.landBed || 0)*H, dur = V.fcNap || 90;
+  var hn = BC.hotelNap(S, n, st, dur);
+  h += '<div class="seg three" role="group" aria-label="Nap length" style="margin-bottom:10px">' + [60, 90, 120].map(function(m){
+    return '<button type="button" data-act="fcNap" data-v="' + m + '" aria-pressed="' + (dur === m) + '">' + m + ' min</button>'; }).join('') + '</div>';
+  h += '<div class="card" style="padding:14px 16px"><div class="t3">Nap starts ' + esc(BC.hm(f.t.tz, st)) + ' (your hotel bed time: landing plus ' + (+S.landBed || 0) + ' h)</div><div style="margin-top:6px">' +
+    fcLines({word:hn.word, solMin:hn.latencyMin, sleepMin:hn.sleepMin, durMin:dur}) + '</div>';
+  if(hn.has){
+    var A = hn.after, W = hn.afterWith;
+    h += '<div class="two" style="margin-top:14px;gap:10px"><div><div class="lab">No nap</div><div class="t3" style="margin-top:6px">Lowest awake, next 8 h</div><div>' + (A.minAfter == null ? '–' : wordHTML(A.minAfter, true)) + '</div><div class="t3" style="margin-top:6px">When the nap would end</div><div>' + wordHTML(A.wakeA, true) + '</div></div>' +
+      '<div><div class="lab">With the nap</div><div class="t3" style="margin-top:6px">Lowest awake, next 8 h</div><div>' + (W.minAfter == null ? '–' : wordHTML(W.minAfter, true)) + '</div><div class="t3" style="margin-top:6px">30 min after waking</div><div>' + wordHTML(W.wakeA, true) + '</div></div></div>';
+    var fl = hn.flightsWith.map(function(x, i){ var y = hn.flights[i]; return '<div class="t3">' + esc(f.f.code + ' → ' + f.t.code) + ' lowest point ' + (y.minA == null ? '–' : Math.round(y.minA)) + (x.minA === y.minA ? ' (unchanged)' : ' → ' + Math.round(x.minA)) + ', landing ' + (y.landA == null ? '–' : Math.round(y.landA)) + (x.landA === y.landA ? ' (unchanged)' : ' → ' + Math.round(x.landA)) + '</div>'; }).join('');
+    h += '<div style="margin-top:12px">' + fl + '</div>';
+  }
+  h += '<div class="t3" style="margin-top:12px">' + (calH.n ? 'Corrected by your ' + calH.n + ' logged hotel nap' + (calH.n === 1 ? '' : 's') + '.' : 'No hotel naps logged yet, so this uses the crew rest model. Log yours to correct it.') + '</div>';
+  var logHotel = V.fcLog && V.fcLog.k === 'hotel';
+  h += logHotel ? fcFormHTML() : '<button class="btn sec small" type="button" data-act="fcOpen" data-k="hotel" data-a="' + st + '" data-b="' + (st + dur*MIN) + '" data-id="' + f.id + '" style="margin-top:12px">Log this hotel nap</button>';
+  h += '</div>';
+
+  /* your record and what it has changed */
+  h += '<h2 class="grp-h">Your record</h2>';
+  var corr = function(c, label){ return c.n ? label + ': ' + c.n + ' logged. Sleep ×' + c.q.toFixed(2) + ', falls asleep ×' + c.sol.toFixed(2) + ' (1.00 means no change).' : label + ': none logged.'; };
+  h += '<div class="card" style="padding:12px 16px"><div class="t3">' + esc(corr(calB, 'Crew rests')) + '</div><div class="t3" style="margin-top:6px">' + esc(corr(calH, 'Hotel naps')) + '</div><div class="t3" style="margin-top:6px">A correction moves little until you have about two entries.</div></div>';
+  var L = S.restLog.slice().sort(function(p, q){ return q.a - p.a; });
+  if(!L.length) h += '<p class="foot">Nothing logged yet.</p>';
+  L.forEach(function(x){
+    var tz = x.kind === 'hotel' ? f.t.tz : f.f.tz, pr = x.pred || {};
+    var fl2 = x.flight != null ? (Pl.flights.filter(function(g){ return String(g.id) === String(x.flight); })[0] || null) : null;
+    if(fl2) tz = x.kind === 'hotel' ? fl2.t.tz : fl2.f.tz;
+    var mins = Math.round((x.b - x.a)/MIN);
+    h += '<div class="list" style="margin-top:8px"><div class="row static" style="align-items:flex-start;flex-direction:column;gap:4px"><span class="t1">' + esc((x.kind === 'hotel' ? 'Hotel nap' : 'Crew rest') + ' · ' + BC.dow(tz, x.a) + ' ' + BC.hm(tz, x.a) + '–' + BC.hm(tz, x.b) + ' · ' + mins + ' min') + '</span>' +
+      '<span class="t3">Predicted: falls asleep in about ' + Math.round(pr.sol || 0) + ' min, sleep about ' + Math.round(Math.max(0, mins - (pr.sol || 0))*(pr.q || 0)) + ' min.</span>' +
+      '<span class="t3">You logged: ' + (x.lat == null ? 'time to sleep not known' : 'falls asleep in ' + Math.round(x.lat) + ' min') + ', slept ' + Math.round(x.slept) + ' min.</span>' +
+      '<button class="btn sec small" type="button" data-act="fcDel" data-id="' + x.id + '" style="color:var(--danger);margin-top:4px">Delete</button></div></div>';
+  });
+
+  /* the optional alertness test */
+  h += '<h2 class="grp-h">Alertness test (optional)</h2>';
+  h += '<p class="foot">A one-minute reaction test on this phone. It is a rough guide, not a clinical measure, and it does not change the forecast.</p>';
+  h += '<button class="btn sec" type="button" data-go="pvt/' + f.id + '">Take the test</button>';
+  var T = S.pvt.slice().sort(function(p, q){ return q.at - p.at; });
+  T.forEach(function(x){ h += '<div class="list" style="margin-top:8px"><div class="row static"><span class="main"><span class="t1">' + esc(BC.dow(fcHomeTz(), x.at) + ' ' + BC.hm(fcHomeTz(), x.at)) + '</span><span class="t3">Median ' + Math.round(x.med) + ' ms · ' + x.lapses + ' slow ' + (x.lapses === 1 ? 'try' : 'tries') + ' of ' + x.n + '</span></span><button class="btn sec small" type="button" data-act="pvtDel" data-id="' + x.id + '" style="color:var(--danger)">Delete</button></div></div>'; });
+  return h;
+}
+function fcHomeTz(){ var ap = BC.airport(S.home); return ap ? ap.tz : 'UTC'; }
+/* the alertness test: five taps to a green box, an early tap starts that try again */
+function pvtWait(){
+  var T = V.pvt;
+  T.timer = setTimeout(function(){ if(V.pvt !== T || T.st !== 'wait') return; T.st = 'go'; T.t0 = performance.now(); render(); }, 2000 + Math.random()*4000);
+}
+function pvtStart(){
+  if(V.pvt) clearTimeout(V.pvt.timer);
+  V.pvt = {st:'wait', rts:[], early:0, timer:null, t0:0};
+  pvtWait(); render();
+}
+function pvtTap(){
+  var T = V.pvt; if(!T) return;
+  if(T.st === 'wait'){ T.early++; clearTimeout(T.timer); pvtWait(); render(); return; }
+  if(T.st === 'go'){
+    T.rts.push(performance.now() - T.t0);
+    if(T.rts.length >= 5){ T.st = 'done'; } else { T.st = 'wait'; pvtWait(); }
+    render();
+  }
+}
+function pvtMedian(a){ var s = a.slice().sort(function(p, q){ return p - q; }), m = s.length >> 1; return s.length % 2 ? s[m] : (s[m-1] + s[m])/2; }
+function pvtSave(){
+  var T = V.pvt; if(!T || T.st !== 'done') return;
+  var back = 'fc' + (V.arg ? '/' + V.arg : '');
+  if(!Array.isArray(S.pvt)) S.pvt = [];
+  S.pvt.push({id:uid(S.pvt), at:now(), med:pvtMedian(T.rts), lapses:T.rts.filter(function(x){ return x >= 500; }).length, n:T.rts.length, early:T.early});
+  V.pvt = null; save(); go(back);
+}
+function viewPvt(arg){
+  var h = navBar('fc' + (arg ? '/' + arg : ''), 'Rest forecast');
+  var T = V.pvt || {st:'ready', rts:[], early:0};
+  h += '<header style="padding:0 4px 2px"><h1>Alertness test</h1><div class="sub">Optional · about one minute · a rough guide</div></header>';
+  var box = function(bg, txt, act){ return '<button type="button"' + (act ? ' data-act="' + act + '"' : ' disabled') + ' style="width:100%;min-height:260px;border:0;border-radius:22px;background:' + bg + ';color:#fff;font-size:28px;font-weight:700">' + txt + '</button>'; };
+  if(T.st === 'ready') h += '<p class="foot">Tap the box as soon as it turns green. Five tries. A tap while it is still grey counts as an early tap and that try starts again. The result is kept for your record and does not change the forecast.</p><button class="btn" type="button" data-act="pvtStart">Start</button>';
+  else if(T.st === 'wait') h += '<p class="foot">Try ' + (T.rts.length + 1) + ' of 5. Wait for green.</p>' + box('var(--fill)', '<span style="color:var(--label)">Wait…</span>', 'pvtTap');
+  else if(T.st === 'go') h += '<p class="foot">Try ' + (T.rts.length + 1) + ' of 5.</p>' + box('var(--ok, #2fa05a)', 'TAP', 'pvtTap');
+  else {
+    var med = pvtMedian(T.rts), lap = T.rts.filter(function(x){ return x >= 500; }).length;
+    h += '<div class="card" style="padding:16px 18px"><div class="t1">Median ' + Math.round(med) + ' ms</div><div class="t3" style="margin-top:6px">' + lap + ' slow ' + (lap === 1 ? 'try' : 'tries') + ' (500 ms or more) of 5' + (T.early ? ' · ' + T.early + ' early ' + (T.early === 1 ? 'tap' : 'taps') : '') + '</div></div>' +
+      '<div class="two" style="margin-top:12px;gap:8px"><button class="btn sec" type="button" data-act="pvtStart">Again</button><button class="btn" type="button" data-act="pvtSave">Save</button></div>';
+  }
   return h;
 }
 
@@ -1745,6 +1911,7 @@ function go(path){
   if(view === 'chart' && arg) V.chartMetric = arg;
   V.view = view; V.arg = arg; V.flash = ''; V.confirmClear = false; V.destMsg = '';
   if(view === 'lay') V.layPick[arg] = null;
+  if(view !== 'pvt' && V.pvt){ clearTimeout(V.pvt.timer); V.pvt = null; }
   try{ history.replaceState(null, '', '#' + path); }catch(e){}
   render(); window.scrollTo(0, 0);
 }
@@ -1760,13 +1927,15 @@ function render(){
     else if(V.view === 'rest') h = viewRest(V.arg);
     else if(V.view === 'settings') h = viewSettings();
     else if(V.view === 'dest') h = viewDest();
+    else if(V.view === 'fc') h = viewFc(V.arg);
+    else if(V.view === 'pvt') h = viewPvt(V.arg);
     else { V.view = 'now'; h = viewNow(); }
   }catch(err){ h = '<p class="err">Something went wrong drawing this screen: ' + esc(err.message) + '</p>'; if(window.console) console.error(err); }
   rendering = true;
   try{ app.innerHTML = '<div class="stack">' + h + '</div>'; }finally{ rendering = false; }
   if(renderAgain){ renderAgain = false; setTimeout(render, 0); }
   try{ V.lastSum = planSummary(P()); }catch(e3){}
-  var tab = {now:'now', chart:'now', trip:'trip', lay:'trip', rest:V.from === 'now' ? 'now' : 'trip', settings:'settings', dest:'settings'}[V.view];
+  var tab = {now:'now', chart:'now', trip:'trip', lay:'trip', rest:V.from === 'now' ? 'now' : 'trip', fc:'trip', pvt:'trip', settings:'settings', dest:'settings'}[V.view];
   document.querySelectorAll('.tab').forEach(function(t){ if(t.dataset.go === tab) t.setAttribute('aria-current', 'page'); else t.removeAttribute('aria-current'); });
   if(V.view === 'trip' && V.scrollNow){ V.scrollNow = false; var nl = document.querySelector('.nowline'); if(nl) setTimeout(function(){ nl.scrollIntoView({block:'center'}); }, 0); }
 }
@@ -1792,6 +1961,15 @@ document.addEventListener('click', function(e){
     var Pl2 = P(), L2 = layById(Pl2, id), pick = V.layPick[id] || L2.picked;
     var cfgU = S.lay[id] || (S.lay[id] = {}); cfgU.choice = pick; if(pick !== 'custom') delete cfgU.custom; save(); go('trip'); return;
   }
+  if(act === 'fcNap'){ V.fcNap = +b.dataset.v; V.fcLog = null; render(); return; }
+  if(act === 'fcOpen'){ fcOpen(b.dataset); return; }
+  if(act === 'fcCancel'){ V.fcLog = null; V.fcErr = ''; render(); return; }
+  if(act === 'fcSave'){ fcSaveLog(); return; }
+  if(act === 'fcDel'){ S.restLog = S.restLog.filter(function(x){ return String(x.id) !== String(id); }); save(); render(); return; }
+  if(act === 'pvtStart'){ pvtStart(); return; }
+  if(act === 'pvtTap'){ pvtTap(); return; }
+  if(act === 'pvtSave'){ pvtSave(); return; }
+  if(act === 'pvtDel'){ S.pvt = S.pvt.filter(function(x){ return String(x.id) !== String(id); }); save(); render(); return; }
   if(act === 'cv'){ V.chartView = b.dataset.v; render(); return; }
   if(act === 'cm'){ V.chartMetric = b.dataset.v; try{ history.replaceState(null, '', '#chart/' + V.chartMetric); }catch(e2){} render(); return; }
   if(act === 'bedNow'){
