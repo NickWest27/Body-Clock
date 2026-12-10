@@ -2,7 +2,7 @@
    so an update arrives the next time the app is opened. Change VERSION when you ship a new build. */
 const VERSION = '2026-12-10.54';
 const CACHE = 'bc2-main-' + VERSION;
-const ASSETS = ['./', './index.html', './crew-rest.html', './engine.js', './crew-ui.js', './airports.js', './manifest.webmanifest', './icon.svg', './icon-192.png', './icon-512.png', './apple-touch-icon.png'];
+const ASSETS = ['./', './index.html', './crew-rest.html', './engine.js', './crew-ui.js', './health.js', './airports.js', './manifest.webmanifest', './icon.svg', './icon-192.png', './icon-512.png', './apple-touch-icon.png'];
 
 self.addEventListener('install', function(e){
   e.waitUntil(caches.open(CACHE).then(function(c){ return c.addAll(ASSETS); }).then(function(){ return self.skipWaiting(); }));

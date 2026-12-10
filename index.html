@@ -208,6 +208,7 @@ details.how p{font-size:15px;line-height:21px;color:var(--sec)}
 <script src="airports.js"></script>
 <script src="engine.js"></script>
 <script src="crew-ui.js"></script>
+<script src="health.js"></script>
 <script>
 (function(){
 'use strict';
@@ -1508,10 +1509,39 @@ function fcSaveLog(){
   var kind = L.k === 'hotel' ? 'hotel' : 'bunk';
   var pred = BC.forecastRest(S, now(), a, b, kind === 'hotel' ? 'hotel' : 'rest').pred;
   if(!Array.isArray(S.restLog)) S.restLog = [];
-  S.restLog.push({id:uid(S.restLog), kind:kind, flight:L.fid, a:a, b:b, slept:slept, lat:lat, pred:pred, at:now()});
+  S.restLog.push({id:uid(S.restLog), kind:kind, flight:L.fid, a:a, b:b, slept:slept, lat:lat, pred:pred, at:now(), src:'self'});
   S.restLog.sort(function(p, q){ return p.a - q.a; });
   V.fcLog = null; V.fcErr = ''; save(); render();
 }
+/* Apple Health sleep: kept on this phone only, in its own key, so it is not synced or sent anywhere */
+var HK_KEY = 'bodyclock2-health';
+function hkLoad(){ try{ var o = JSON.parse(localStorage.getItem(HK_KEY) || 'null'); return o && Array.isArray(o.samples) ? o : null; }catch(e){ return null; } }
+function hkStore(o){ try{ if(o) localStorage.setItem(HK_KEY, JSON.stringify(o)); else localStorage.removeItem(HK_KEY); return true; }catch(e){ return false; } }
+async function hkImport(file){
+  if(!file) return;
+  V.hkMsg = 'Reading ' + file.name + '…'; render();
+  try{
+    var samples = await HEALTH.readExport(file);
+    if(!samples.length){ V.hkMsg = 'No sleep records in that file.'; render(); return; }
+    /* keep about 13 months, which is enough to match any trip you log */
+    var cut = samples[samples.length - 1][1] - 400*24*MIN;
+    var keep = samples.filter(function(x){ return x[1] >= cut; });
+    V.hkMsg = hkStore({v:1, at:now(), samples:keep}) ? 'Imported ' + keep.length + ' sleep records.' : 'Not enough room on this phone to keep them.';
+  }catch(e){ V.hkMsg = e.message || 'Could not read that file.'; }
+  render();
+}
+function hkUse(id){
+  var HK = hkLoad(); if(!HK) return;
+  var x = S.restLog.filter(function(r){ return String(r.id) === String(id); })[0];
+  if(!x) return;
+  var w = HEALTH.summarize(HK.samples, x.a, x.b);
+  if(!w.any) return;
+  x.slept = w.slept; x.lat = w.lat; x.src = 'watch';
+  save(); render();
+}
+document.addEventListener('change', function(e){
+  if(e.target && e.target.id === 'hkFile'){ var f = e.target.files && e.target.files[0]; e.target.value = ''; hkImport(f); }
+});
 function viewFc(arg){
   if(!Array.isArray(S.restLog)) S.restLog = [];
   if(!Array.isArray(S.pvt)) S.pvt = [];
@@ -1554,6 +1584,19 @@ function viewFc(arg){
   h += logHotel ? fcFormHTML() : '<button class="btn sec small" type="button" data-act="fcOpen" data-k="hotel" data-a="' + st + '" data-b="' + (st + dur*MIN) + '" data-id="' + f.id + '" style="margin-top:12px">Log this hotel nap</button>';
   h += '</div>';
 
+  /* Apple Health: the sleep the watch recorded, from an export you choose */
+  var HK = hkLoad();
+  h += '<h2 class="grp-h">Apple Health</h2><div class="card" style="padding:14px 16px">';
+  if(HK && HK.samples.length){
+    var tzH = fcHomeTz(), first = HK.samples[0][0], last = HK.samples[HK.samples.length - 1][1];
+    h += '<div class="t1">' + HK.samples.length + ' sleep records</div><div class="t3" style="margin-top:4px">From ' + esc(BC.dayShort(tzH, first)) + ' to ' + esc(BC.dayShort(tzH, last)) + '. Kept on this phone only; not synced.</div>' +
+         '<button class="btn sec small" type="button" data-act="hkClear" style="margin-top:10px;color:var(--danger)">Forget them</button>';
+  } else h += '<div class="t3">No sleep imported yet.</div>';
+  h += '<div class="t3" style="margin-top:10px">Choose the export.zip from Health (Health, your profile picture, Export All Health Data), or export.xml if you unzipped it. It is read on this phone and nothing is sent.</div>' +
+       '<input type="file" id="hkFile" accept=".zip,.xml" class="pill" style="margin-top:10px;width:100%;box-sizing:border-box">';
+  if(V.hkMsg) h += '<div class="t3" style="margin-top:8px">' + esc(V.hkMsg) + '</div>';
+  h += '</div>';
+
   /* your record and what it has changed */
   h += '<h2 class="grp-h">Your record</h2>';
   var corr = function(c, label){ return c.n ? label + ': ' + c.n + ' logged. Sleep ×' + c.q.toFixed(2) + ', falls asleep ×' + c.sol.toFixed(2) + ' (1.00 means no change).' : label + ': none logged.'; };
@@ -1565,10 +1608,17 @@ function viewFc(arg){
     var fl2 = x.flight != null ? (Pl.flights.filter(function(g){ return String(g.id) === String(x.flight); })[0] || null) : null;
     if(fl2) tz = x.kind === 'hotel' ? fl2.t.tz : fl2.f.tz;
     var mins = Math.round((x.b - x.a)/MIN);
+    var wl = '';
+    if(HK){
+      var w = HEALTH.summarize(HK.samples, x.a, x.b);
+      wl = w.any ? '<span class="t3">Watch: slept about ' + w.slept + ' min' + (w.lat == null ? '' : ', asleep after ' + w.lat + ' min') + '.</span>' +
+           '<button class="btn sec small" type="button" data-act="hkUse" data-id="' + x.id + '" style="margin-top:4px">Use the watch’s numbers</button>'
+         : '<span class="t3">No watch data for this time.</span>';
+    }
     h += '<div class="list" style="margin-top:8px"><div class="row static" style="align-items:flex-start;flex-direction:column;gap:4px"><span class="t1">' + esc((x.kind === 'hotel' ? 'Hotel nap' : 'Crew rest') + ' · ' + BC.dow(tz, x.a) + ' ' + BC.hm(tz, x.a) + '–' + BC.hm(tz, x.b) + ' · ' + mins + ' min') + '</span>' +
       '<span class="t3">Predicted: falls asleep in about ' + Math.round(pr.sol || 0) + ' min, sleep about ' + Math.round(Math.max(0, mins - (pr.sol || 0))*(pr.q || 0)) + ' min.</span>' +
       '<span class="t3">You logged: ' + (x.lat == null ? 'time to sleep not known' : 'falls asleep in ' + Math.round(x.lat) + ' min') + ', slept ' + Math.round(x.slept) + ' min.</span>' +
-      '<button class="btn sec small" type="button" data-act="fcDel" data-id="' + x.id + '" style="color:var(--danger);margin-top:4px">Delete</button></div></div>';
+      wl + '<button class="btn sec small" type="button" data-act="fcDel" data-id="' + x.id + '" style="color:var(--danger);margin-top:4px">Delete</button></div></div>';
   });
 
   /* the optional alertness test */
@@ -1969,6 +2019,8 @@ document.addEventListener('click', function(e){
   if(act === 'pvtStart'){ pvtStart(); return; }
   if(act === 'pvtTap'){ pvtTap(); return; }
   if(act === 'pvtSave'){ pvtSave(); return; }
+  if(act === 'hkUse'){ hkUse(id); return; }
+  if(act === 'hkClear'){ hkStore(null); V.hkMsg = 'Apple Health sleep forgotten.'; render(); return; }
   if(act === 'pvtDel'){ S.pvt = S.pvt.filter(function(x){ return String(x.id) !== String(id); }); save(); render(); return; }
   if(act === 'cv'){ V.chartView = b.dataset.v; render(); return; }
   if(act === 'cm'){ V.chartMetric = b.dataset.v; try{ history.replaceState(null, '', '#chart/' + V.chartMetric); }catch(e2){} render(); return; }

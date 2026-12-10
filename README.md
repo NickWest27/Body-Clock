@@ -51,6 +51,8 @@ Settings › Tools › Crew rest calculator (`crew-rest.html`) is the same layou
 
 Crew rest screen › Forecast and log this flight. For each crew rest: the model's forecast (how long until you fall asleep, how much sleep, and a word for it). For a hotel nap on arrival (starts at your hotel bed time, 60, 90 or 120 min): your lowest alertness awake in the next 8 hours and your alertness when the nap would end, with and without it. Log how each rest or nap went (time to fall asleep if you know it, and minutes slept). Each entry keeps the prediction made before it, and the app corrects its sleep and time-to-sleep estimates toward your record, shrunk so one entry moves them little. The plan uses the same correction. Nothing measures your sleep: the minutes are what you type.
 
+Apple Health: on the same screen, choose the export.zip from Health (Health, your profile picture, Export All Health Data), or export.xml if you unzipped it. Only sleep records are kept, on this phone, in their own store that is not synced. Each logged rest or nap then shows what the watch recorded for that time, and Use the watch's numbers copies its minutes asleep and time to fall asleep into the entry. A watch that is off during a rest gives no data, and the entry is left as you logged it.
+
 The optional alertness test is a one-minute reaction test (five tries). It is a rough guide, is not used in the forecast, and is not a clinical measure.
 
 ## Body clock tunnel
